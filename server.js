@@ -77,7 +77,7 @@ async function doLogin(req, res, { userId, mode }) {
   audit("join", { user: ak.username, world, as: user.name, mode });
   const target = new URL(r.redirect, "http://x");
   target.searchParams.set("phone", mode === "phone" ? "on" : "off");
-  res.setHeader("set-cookie", sessionCookie(s.session));
+  res.setHeader("set-cookie", sessionCookie(r.session));
   redirect(res, target.pathname + target.search);
 }
 
@@ -356,9 +356,10 @@ const sessionCookie = session => `session=${session}; Path=/; HttpOnly; Secure; 
  */
 async function adminBrowserSession(req) {
   const own = cookieOf(req, "session");
-  if ( own && await adminLogin(own) ) return own;
+  const mine = own && await adminLogin(own);
+  if ( mine ) return mine;
   const fresh = await bareSession();
-  return (fresh && await adminLogin(fresh)) ? fresh : null;
+  return fresh ? adminLogin(fresh) : null;
 }
 
 /**

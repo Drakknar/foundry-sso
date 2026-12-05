@@ -30,12 +30,17 @@ export async function bareSession() {
   return session;
 }
 
+/**
+ * The session id Foundry set last. A login can set two: Foundry 14.371 first creates a session for a request whose
+ * cookie it doesn't know, then rotates it on login, and only the second one stays valid.
+ */
 function sessionFrom(res) {
+  let session = null;
   for ( const c of res.headers.getSetCookie() ) {
     const m = /^session=([^;]+)/.exec(c);
-    if ( m ) return m[1];
+    if ( m ) session = m[1];
   }
-  return null;
+  return session;
 }
 
 /** Foundry's /api/status: { active, version, world?, system?, users? }. */
@@ -55,8 +60,11 @@ export const adminCredentials = () => ({ adminUsername: ADMIN_USERNAME, adminPas
 export const ADMIN_REFUSED = "Foundry refused the admin login. Check FOUNDRY_ADMIN_USERNAME / FOUNDRY_ADMIN_PASSWORD.";
 
 /**
- * Makes a Foundry session administrator: POST /auth, as Foundry's admin form does. True when Foundry accepted it
- * (redirect to /setup); false on a wrong login (401) or while a world runs (redirect to /join).
+ * Makes a Foundry session administrator: POST /auth, as Foundry's admin form does. Returns the administrator session
+ * id when Foundry accepted it (redirect to /setup), null on a wrong login (401) or while a world runs (redirect to
+ * /join). Since 14.371 Foundry replaces the session with a new id on a successful login (sessions.mjs, against
+ * session fixation) and deletes the old one, so the id to use is the one in its Set-Cookie; a session that already
+ * was administrator keeps its id and gets no new cookie.
  */
 export async function adminLogin(session) {
   const res = await foundryFetch(`${FOUNDRY}/auth`, {
@@ -66,15 +74,17 @@ export async function adminLogin(session) {
   });
   await res.arrayBuffer();
   const location = res.headers.get("location");
-  return (res.status >= 300) && (res.status < 400) && !!location && /\/setup$/.test(new URL(location, FOUNDRY).pathname);
+  const ok = (res.status >= 300) && (res.status < 400) && !!location && /\/setup$/.test(new URL(location, FOUNDRY).pathname);
+  return ok ? (sessionFrom(res) || session) : null;
 }
 
 /** A fresh administrator session while no world runs. Returns the session id. */
 export async function adminSession() {
   const session = await bareSession();
   if ( !session ) throw new Error("Foundry gave no session cookie");
-  if ( !(await adminLogin(session)) ) throw new Error(ADMIN_REFUSED);
-  return session;
+  const admin = await adminLogin(session);
+  if ( !admin ) throw new Error(ADMIN_REFUSED);
+  return admin;
 }
 
 /** POST /setup as administrator, the way Foundry's own setup page does, with the admin login in the body. */
@@ -179,7 +189,10 @@ export const socketCall = (session, event) => withSocket(session, call => call(e
 
 /* ----------------------------------------------- Users ----------------------------------------------- */
 
-/** Log a Foundry session in as a user. Returns { ok, redirect } or { ok: false, error }. */
+/**
+ * Log a Foundry session in as a user. Returns { ok, redirect, session } or { ok: false, error }. Since 14.371 Foundry
+ * gives the logged-in user a new session id (Set-Cookie) and deletes the old one: use `session` from here on.
+ */
 export async function join(session, userId, password) {
   const res = await foundryFetch(`${FOUNDRY}/join`, {
     method: "POST",
@@ -194,7 +207,7 @@ export async function join(session, userId, password) {
   const text = await res.text();
   if ( res.ok ) {
     const data = JSON.parse(text);
-    if ( data.status === "success" ) return { ok: true, redirect: data.redirect || "/game" };
+    if ( data.status === "success" ) return { ok: true, redirect: data.redirect || "/game", session: sessionFrom(res) || session };
   }
   return { ok: false, error: ERRORS[text] || text || `HTTP ${res.status}` };
 }
@@ -227,11 +240,13 @@ export async function modifyUsers(action, operation) {
   if ( s.noWorld ) throw new Error("No world is running: Foundry users can only be changed while their world runs.");
   const gms = s.data.users.filter(u => u.role === ROLES.gamemaster);
   let joined = null;
+  let session = null;
   for ( const gm of gms ) {
-    if ( (await join(s.session, gm._id, PASSWORD)).ok ) { joined = gm; break; }
+    const r = await join(s.session, gm._id, PASSWORD);
+    if ( r.ok ) { joined = gm; session = r.session; break; }
   }
   if ( !joined ) throw new Error("None of this world's Gamemaster users accepts the shared password, so the service can't change users.");
-  return withSocket(s.session, async (call, events) => {
+  return withSocket(session, async (call, events) => {
     if ( events.session && !events.session.userId ) throw new Error(`Foundry didn't attach ${joined.name} to the socket.`);
     const r = await call("modifyDocument", { type: "User", action, operation: { modifiedTime: Date.now(), render: true, ...operation } });
     if ( r?.error ) throw new Error(r.error.message || String(r.error));
