@@ -1,5 +1,5 @@
-// Talking to Foundry VTT 14 server-side: sessions, the join and setup forms, and its Socket.IO API over HTTP
-// long-polling (no client library).
+// Talking to Foundry VTT 14 server-side: sessions, the join and setup forms, and its Socket.IO API over a WebSocket
+// (Node's built-in client, no library).
 import { FOUNDRY, PASSWORD, ADMIN_USERNAME, ADMIN_PASSWORD } from "./config.js";
 
 // Foundry roles (common/constants.mjs USER_ROLES).
@@ -133,54 +133,68 @@ export function newer(a, b) {
 /* ----------------------------------------------- Socket ----------------------------------------------- */
 
 /**
- * Runs fn(call, events) on one Foundry Socket.IO connection over HTTP long-polling: open → connect namespace →
+ * Runs fn(call, events) on one Foundry Socket.IO connection over a WebSocket: engine.io open → connect namespace →
  * call(event, ...args) emits with an ack id and waits for its "43<id>[...]" answer. `events` keeps the last payload
  * of each event the server pushed (Foundry sends "session" right after connecting: { userId } when a user is attached).
+ *
+ * WebSocket only: Foundry's own client never polls, and since 14.371 Foundry no longer completes a long-polling
+ * connection (sockets.mjs allowRequest/configureConnection apply WebSocket-only limits to anonymous connections).
+ * No Origin header is sent, so Foundry's origin check (browsers only) doesn't apply.
  */
 export async function withSocket(session, fn) {
-  const headers = { cookie: `session=${session}` };
-  const base = `${FOUNDRY}/socket.io/?EIO=4&transport=polling`;
-  const open = await (await foundryFetch(`${base}&t=${Date.now()}`, { headers })).text();
-  const sid = JSON.parse(open.slice(open.indexOf("{"))).sid;
-  const url = `${base}&sid=${encodeURIComponent(sid)}`;
-  const send = body => foundryFetch(url, { method: "POST", headers: { ...headers, "content-type": "text/plain;charset=UTF-8" }, body });
+  const ws = new WebSocket(`${FOUNDRY.replace(/^http/, "ws")}/socket.io/?EIO=4&transport=websocket`,
+    { headers: { cookie: `session=${session}` } });
   const events = {};
   const acks = new Map();
   let connected = false;
-  let nextId = 0;
-  const poll = async () => {
-    for ( const p of (await (await foundryFetch(`${url}&t=${Date.now()}`, { headers })).text()).split("\x1e") ) {
-      if ( p === "2" ) await send("3");                         // engine.io ping → pong
-      else if ( p.startsWith("40") ) connected = true;
-      else if ( p.startsWith("43") ) {
-        const m = /^43(\d+)/.exec(p);
-        if ( m ) acks.set(Number(m[1]), JSON.parse(p.slice(m[0].length))[0]);
-      }
-      else if ( p.startsWith("42") ) {
-        try { const [event, data] = JSON.parse(p.slice(2)); events[event] = data; } catch {}
-      }
+  let failure = null;
+  let finished = false;
+  let wake = () => {};
+  ws.onmessage = ({ data }) => {
+    const p = String(data);
+    if ( p === "2" ) ws.send("3");                              // engine.io ping → pong
+    else if ( p.startsWith("0") ) ws.send("40");                // engine.io open → connect the main namespace
+    else if ( p.startsWith("40") ) connected = true;
+    else if ( p.startsWith("41") ) failure ??= new Error("Foundry closed the socket (unknown or expired session)");
+    else if ( p.startsWith("44") ) failure ??= new Error(`Foundry refused the socket: ${p.slice(2)}`);
+    else if ( p.startsWith("43") ) {
+      const m = /^43(\d+)/.exec(p);
+      if ( m ) acks.set(Number(m[1]), JSON.parse(p.slice(m[0].length))[0]);
     }
+    else if ( p.startsWith("42") ) {
+      try { const [event, payload] = JSON.parse(p.slice(2)); events[event] = payload; } catch {}
+    }
+    wake();
   };
+  ws.onerror = ws.onclose = () => {
+    if ( !finished ) failure ??= new Error(connected ? "Foundry closed the socket" : "Foundry's socket didn't connect");
+    wake();
+  };
+  // Resolves once done() is true; rejects on a socket failure or after `ms` (one waiter at a time: calls are sequential).
+  const until = (done, what, ms = 15000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { wake = () => {}; reject(new Error(what)); }, ms);
+    wake = () => {
+      if ( done() ) { clearTimeout(timer); wake = () => {}; resolve(); }
+      else if ( failure ) { clearTimeout(timer); wake = () => {}; reject(failure); }
+    };
+    wake();
+  });
   try {
-    await send("40");
-    // Only until connected: an empty long-poll would hang until Foundry's 20 s ping.
-    for ( let i = 0; !connected; i++ ) {
-      if ( i >= 10 ) throw new Error("Foundry's socket didn't connect");
-      await poll();
-    }
+    await until(() => connected, "Foundry's socket didn't connect");
+    // Foundry sends "session" right after the connect; modifyUsers checks it. Older builds may not: don't insist.
+    await until(() => "session" in events, "no session event", 2000).catch(e => { if ( e === failure ) throw e; });
+    let nextId = 0;
     const call = async (event, ...args) => {
       const id = nextId++;
-      await send(`42${id}${JSON.stringify([event, ...args])}`);
-      for ( let i = 0; i < 20; i++ ) {
-        if ( acks.has(id) ) return acks.get(id);
-        await poll();
-      }
-      throw new Error(`No ${event} answer from Foundry`);
+      ws.send(`42${id}${JSON.stringify([event, ...args])}`);
+      await until(() => acks.has(id), `No ${event} answer from Foundry`);
+      return acks.get(id);
     };
     return await fn(call, events);
   } finally {
+    finished = true;
     // Leave the namespace (Foundry marks the user inactive), then close the transport.
-    send("41").then(() => send("1")).catch(() => {});
+    try { if ( ws.readyState === WebSocket.OPEN ) ws.send("41"); ws.close(); } catch {}
   }
 }
 

@@ -20,7 +20,7 @@ import { audit } from "./audit.js";
 import { mcpServer } from "./mcp.js";
 import { tools } from "./tools.js";
 
-const VERSION = "0.4.4";
+const VERSION = "0.4.5";
 // Foundry's own session lifetime (sessions.mjs: 864e5 ms).
 const SESSION_MAX_AGE = 86400;
 // Foundry routes that need the server administrator (views/*.mjs); they reach Foundry only through this service.
